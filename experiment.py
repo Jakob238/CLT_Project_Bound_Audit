@@ -1,6 +1,6 @@
 # Jakob Linenberger and Brayden Garner
 
-# NOT FINISHED (ONLY HELPED WITH SOME FUNCTIONALITY - PLEASE CHECK)
+# FINISHED (CHECKED)
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
@@ -15,13 +15,40 @@ SLAB_RIGHT = 0.65
 FLIP_PROB = 0.2
 THRESHOLD = 0.5
 
+# smooth-margin model (alpha = 1/gamma)
+def smooth_prob(x, gamma):
+    return 0.5 + 0.5 * np.sign(x - 0.5) * np.abs(2 * x - 1)**gamma
+
+# Epanechnikov kernel and local-linear predictor
+def epanechnikov(u):
+    return np.where(np.abs(u) <= 1.0, 0.75 * (1.0 - u**2), 0.0)
+
+def local_linear_predict(X_train, y_train, X_query, h):
+    #vectorized 1-D local-linear regression (returns eta^at each query point).
+    X_train = np.asarray(X_train).ravel()
+    y_train = np.asarray(y_train).ravel()
+    X_query = np.asarray(X_query).ravel()
+    dx = X_train[None, :] - X_query[:, None]
+    u = dx / h
+    w = epanechnikov(u)
+    S0 = np.sum(w, axis=1)
+    S1 = np.sum(w * dx, axis=1)
+    S2 = np.sum(w * dx**2, axis=1)
+    T0 = np.sum(w * y_train[None, :], axis=1)
+    T1 = np.sum(w * y_train[None, :] * dx, axis=1)
+    det = S0 * S2 - S1**2
+    a = np.zeros(len(X_query))
+    mask = (np.abs(det) > 1e-12) & (S0 > 1e-8)
+    a[mask] = (S2[mask] * T0[mask] - S1[mask] * T1[mask]) / det[mask]
+    a[~mask & (S0 > 1e-8)] = T0[~mask & (S0 > 1e-8)] / S0[~mask & (S0 > 1e-8)]
+    a[S0 < 1e-8] = np.mean(y_train)
+    return np.clip(a, 0.0, 1.0)
 
 # determines the probability of the positive class for the slab experiment
 def slab_prob(x):
     eta = 0.5 + 0.5 * np.sign(x - 0.5) * np.abs(2 * x - 1)
     eta[(x >= SLAB_LEFT) & (x <= SLAB_RIGHT)] = 0.5
     return eta
-
 
 # determines the probability of the positive class for the massart experiment
 def massart_prob(x):
@@ -31,8 +58,7 @@ def massart_prob(x):
         1 - FLIP_PROB
     )
 
-
-def create_data(experiment, n, seed):
+def create_data(experiment, n, seed, gamma=1.0): # <-- gamma added (default keeps old calls working)
     rand_gen = np.random.default_rng(seed)
 
     # random numbers are used for the training data
@@ -46,13 +72,15 @@ def create_data(experiment, n, seed):
     elif experiment == "massart":
         train_prob = massart_prob(x_train)
         test_prob = massart_prob(x_test)
+    elif experiment == "smooth":
+        train_prob = smooth_prob(x_train, gamma)
+        test_prob = smooth_prob(x_test, gamma)
     else:
         raise ValueError("This is an unknown experiment")
 
     y_train = rand_gen.binomial(1, train_prob)
 
     return x_train, y_train, x_test, test_prob
-
 
 # fits the threshold using the training data
 def threshold_fit(x, y):
@@ -75,7 +103,6 @@ def threshold_fit(x, y):
 
     return thresholds[np.argmin(train_errors)]
 
-
 # calculates the excess risk from predictions and class probabilities
 def find_excess_risk(preds, eta):
     risk = np.mean(
@@ -86,39 +113,26 @@ def find_excess_risk(preds, eta):
 
     return risk - bayes_risk
 
-
 # responsible for running the experiments with different sample sizes
 def run_experiments():
+    # slab / massart (threshold ERM only)
     for experiment in ["slab", "massart"]:
         for i in SAMPLE_SIZES:
             excess_risks = []
             thresholds = []
 
             for seed in range(NUM_SEEDS):
-                # creates the training and test data
                 x_train, y_train, x_test, test_prob = create_data(
                     experiment, i, seed
                 )
-
-                # fits the threshold using the trainng data
                 threshold = threshold_fit(x_train, y_train)
-
-                # makes predictions on the test data
                 preds = (x_test >= threshold).astype(int)
-
-                # calculates the excess risk
-                excess_risk = find_excess_risk(
-                    preds, test_prob
-                )
-
+                excess_risk = find_excess_risk(preds, test_prob)
                 excess_risks.append(excess_risk)
                 thresholds.append(threshold)
 
-            # calculates the average results across all seeds
             excess_risk_mean = np.mean(excess_risks)
             threshold_mean = np.mean(thresholds)
-
-            # finally prints the results
             print(
                 experiment,
                 "n =", i,
@@ -126,8 +140,109 @@ def run_experiments():
                 "average excess risk =", round(excess_risk_mean, 4)
             )
 
+    # smooth-margin plug-in (and threshold ERM for comparison)
+    print("\nSmooth margin (plug-in vs threshold ERM)")
+    for gamma, alpha in [(1.0, 1), (0.5, 2)]:
+        print(f"\nalpha = {alpha} (gamma = {gamma})")
+        for n in SAMPLE_SIZES:
+            plugin_excess = []
+            erm_excess = []
+            h = 1.0 * n**(-1.0/3.0) # c = 1
+            for seed in range(NUM_SEEDS):
+                x_train, y_train, x_test, test_prob = create_data(
+                    "smooth", n, seed, gamma=gamma
+                )
+                # plug-in
+                eta_hat = local_linear_predict(x_train, y_train, x_test, h)
+                plugin_preds = (eta_hat > 0.5).astype(int)
+                plugin_excess.append(find_excess_risk(plugin_preds, test_prob))
+                # threshold ERM (for comparison)
+                thr = threshold_fit(x_train, y_train)
+                erm_preds = (x_test >= thr).astype(int)
+                erm_excess.append(find_excess_risk(erm_preds, test_prob))
+
+            print(
+                f"n = {n:5d}  "
+                f"plug-in excess = {np.mean(plugin_excess):.5f}  "
+                f"threshold-ERM excess = {np.mean(erm_excess):.5f}"
+            )
+
+# collect results and make table and plot
+def collect_and_plot(n_seeds=None):
+    if n_seeds is None:
+        n_seeds = NUM_SEEDS
+    records = []
+
+    # original slab / massart (threshold ERM)
+    for experiment in ["slab", "massart"]:
+        for n in SAMPLE_SIZES:
+            excesses = []
+            for seed in range(n_seeds):
+                x_train, y_train, x_test, test_prob = create_data(experiment, n, seed)
+                thr = threshold_fit(x_train, y_train)
+                preds = (x_test >= thr).astype(int)
+                excesses.append(find_excess_risk(preds, test_prob))
+            records.append({
+                "experiment": experiment,
+                "alpha": np.nan,
+                "n": n,
+                "method": "threshold-ERM",
+                "excess_mean": np.mean(excesses),
+                "excess_std": np.std(excesses)
+            })
+
+    # smooth margin – plug-in and threshold ERM
+    for gamma, alpha in [(1.0, 1), (0.5, 2)]:
+        for n in SAMPLE_SIZES:
+            h = 1.0 * n**(-1/3)
+            plugin_ex, erm_ex = [], []
+            for seed in range(n_seeds):
+                x_train, y_train, x_test, test_prob = create_data(
+                    "smooth", n, seed, gamma=gamma
+                )
+                # plug-in
+                eta_hat = local_linear_predict(x_train, y_train, x_test, h)
+                plugin_ex.append(find_excess_risk((eta_hat > 0.5).astype(int), test_prob))
+                # threshold ERM
+                thr = threshold_fit(x_train, y_train)
+                erm_ex.append(find_excess_risk((x_test >= thr).astype(int), test_prob))
+            records.append({
+                "experiment": "smooth",
+                "alpha": alpha,
+                "n": n,
+                "method": "plug-in",
+                "excess_mean": np.mean(plugin_ex),
+                "excess_std": np.std(plugin_ex)
+            })
+            records.append({
+                "experiment": "smooth",
+                "alpha": alpha,
+                "n": n,
+                "method": "threshold-ERM",
+                "excess_mean": np.mean(erm_ex),
+                "excess_std": np.std(erm_ex)
+            })
+
+    df = pd.DataFrame(records)
+    print(df.to_string(index=False, float_format="%.5f"))
+    df.to_csv("excess_risk_results.csv", index=False)
+
+    # log-log plot for the smooth-margin plug-in
+    fig, ax = plt.subplots(figsize=(6, 4))
+    for alpha, style in [(1, "o-"), (2, "s--")]:
+        sub = df[(df.experiment == "smooth") & (df.method == "plug-in") & (df.alpha == alpha)]
+        ax.loglog(sub.n, sub.excess_mean, style, label=f"α = {alpha}")
+    ax.set_xlabel("n")
+    ax.set_ylabel("excess risk")
+    ax.set_title("Smooth-margin plug-in excess risk")
+    ax.legend()
+    ax.grid(True, which="both", ls=":")
+    fig.tight_layout()
+    fig.savefig("smooth_margin_loglog.pdf")
+    fig.savefig("smooth_margin_loglog.png", dpi=150)
+    print("\nSaved: excess_risk_results.csv, smooth_margin_loglog.pdf/.png")
+    return df
 
 if __name__ == "__main__":
-    run_experiments()
-
-
+    # run_experiments() # 
+    collect_and_plot() # produces the table + figure
