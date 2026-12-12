@@ -1,6 +1,6 @@
 # Jakob Linenberger and Brayden Garner
 
-# FINISHED (CHECKED)
+# FINISHED (UNCHECKED) - New Sections Added
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
@@ -14,6 +14,12 @@ SLAB_LEFT = 0.35
 SLAB_RIGHT = 0.65
 FLIP_PROB = 0.2
 THRESHOLD = 0.5
+
+# sets up uci banknote experiment parameters
+BANKNOTE_SEEDS = 30
+BANKNOTE_FLIP_PROB = 0.1
+BANKNOTE_TEST_SIZE = 0.30
+BANKNOTE_URL = "https://archive.ics.uci.edu/ml/machine-learning-databases/00267/data_banknote_authentication.txt"
 
 # smooth-margin model (alpha = 1/gamma)
 def smooth_prob(x, gamma):
@@ -113,6 +119,213 @@ def find_excess_risk(preds, eta):
 
     return risk - bayes_risk
 
+# finds the classification error
+def classification_error(preds, y_true):
+    return np.mean(preds != y_true)
+
+# responsible for loading the uci banknote data
+def load_banknote():
+    col_names = [
+        "variance",
+        "skewness",
+        "curtosis",
+        "entropy",
+        "class"
+    ]
+
+    data = pd.read_csv(
+        BANKNOTE_URL,
+        header=None,
+        names=col_names
+    )
+
+    X = data.iloc[:, :-1].to_numpy(dtype=float)
+    y = data["class"].to_numpy(dtype=int)
+
+    return X, y
+
+
+# will split into training and test sets for data
+def banknote_split(X, y, seed):
+    rand_gen = np.random.default_rng(seed)
+    train_idx = []
+    test_idx = []
+
+    # class proportions are maintained in both sets
+    for label in np.unique(y):
+        idx = np.where(y == label)[0].copy()
+        rand_gen.shuffle(idx)
+        num_test = int(round(len(idx) * BANKNOTE_TEST_SIZE))
+        test_idx.extend(idx[:num_test])
+        train_idx.extend(idx[num_test:])
+
+    train_idx = np.array(train_idx)
+    test_idx = np.array(test_idx)
+    rand_gen.shuffle(train_idx)
+    rand_gen.shuffle(test_idx)
+
+    return (
+        X[train_idx],
+        X[test_idx],
+        y[train_idx],
+        y[test_idx]
+    )
+
+
+# training and test data are standardized
+def standardize_banknote(X_train, X_test):
+    mean = np.mean(X_train, axis=0)
+    std = np.std(X_train, axis=0)
+    std[std == 0] = 1.0
+    X_train = (X_train - mean) / std
+    X_test = (X_test - mean) / std
+    return X_train, X_test
+
+
+# training data has been introduced to noise
+def banknote_noise(y, seed):
+    rand_gen = np.random.default_rng(seed)
+    y_noisy = y.copy()
+
+    # based on flip probability some labels are flipped
+    flip_idx = rand_gen.random(len(y)) < BANKNOTE_FLIP_PROB
+    y_noisy[flip_idx] = 1 - y_noisy[flip_idx]
+
+    return y_noisy
+
+
+# four-dimensional Gaussian kernel plug-in predictor
+def banknote_plugin_pred(X_train, y_train, X_test):
+
+    # finds bandwidth using the median distance between training points
+    distances = np.sqrt(
+        np.sum(
+            (X_train[:, None, :] - X_train[None, :, :])**2,
+            axis=2
+        )
+    )
+    upper_distances = distances[
+        np.triu_indices(len(X_train), k=1)
+    ]
+    bandwidth = np.median(upper_distances)
+    if bandwidth <= 1e-12:
+        bandwidth = 1.0
+
+    # finds distances between test and training points
+    test_distances = np.sum(
+        (X_test[:, None, :] - X_train[None, :, :])**2,
+        axis=2
+    )
+
+    weights = np.exp(-test_distances / (2 * bandwidth**2))
+    weight_sums = np.sum(weights, axis=1)
+    weight_sums[weight_sums == 0] = 1e-12
+    eta_hat = (weights @ y_train) / weight_sums
+
+    return (eta_hat > 0.5).astype(int)
+
+# four features find the best threshold for the banknote data
+def banknote_th_fit(X_train, y_train):
+    best_error = float("inf")
+    best_feature = None
+    best_threshold = None
+    best_direction = None
+
+    # each feature find best threshold and direction to minimize error
+    for feature in range(X_train.shape[1]):
+        values = np.unique(X_train[:, feature])
+        thresholds = np.concatenate((
+            [values[0] - 1],
+            (values[:-1] + values[1:]) / 2,
+            [values[-1] + 1]
+        ))
+
+        for threshold in thresholds:
+            for direction in [1, -1]:
+                if direction == 1:
+                    preds = (
+                        X_train[:, feature] >= threshold
+                    ).astype(int)
+                else:
+                    preds = (
+                        X_train[:, feature] < threshold
+                    ).astype(int)
+
+                error = np.mean(preds != y_train)
+
+                # best feature, threshold, and direction are updated if lower error
+                if error < best_error:
+                    best_error = error
+                    best_feature = feature
+                    best_threshold = threshold
+                    best_direction = direction
+
+    return best_feature, best_threshold, best_direction
+
+
+# threshold erm predictor for the banknote data
+def banknote_th_pred(
+    X_test, feature, threshold, direction
+):
+    if direction == 1:
+        return (X_test[:, feature] >= threshold).astype(int)
+    return (X_test[:, feature] < threshold).astype(int)
+
+
+# runs the uci banknote experiment
+def run_banknote():
+    X, y = load_banknote()
+    records = []
+
+    # split, standardize, and add noise to training data for each seed
+    for seed in range(BANKNOTE_SEEDS):
+        X_train, X_test, y_train, y_test = banknote_split(
+            X, y, seed
+        )
+        X_train, X_test = standardize_banknote(
+            X_train, X_test
+        )
+        y_train_noisy = banknote_noise(y_train, seed + 1000)
+
+        # sets up plug in predctor and find classification error
+        plugin_preds = banknote_plugin_pred(
+            X_train, y_train_noisy, X_test
+        )
+        plugin_error = classification_error(
+            plugin_preds, y_test
+        )
+
+        records.append({
+            "seed": seed,
+            "method": "plug-in",
+            "test_error": plugin_error
+        })
+
+        # sets up threshold erm predctor and find classification error
+        feature, threshold, direction = banknote_th_fit(
+            X_train, y_train_noisy
+        )
+        erm_preds = banknote_th_pred(
+            X_test, feature, threshold, direction
+        )
+        erm_error = classification_error(
+            erm_preds, y_test
+        )
+        records.append({
+            "seed": seed,
+            "method": "threshold-ERM",
+            "test_error": erm_error
+        })
+
+    results = pd.DataFrame(records)
+    results.to_csv("banknote_results.csv", index=False)
+    summary = results.groupby("method")["test_error"].agg(
+        ["mean", "std"]
+    )
+    print("\nUCI Banknote Results")
+    print(summary.to_string(float_format="%.5f"))
+    return results
+
 # responsible for running the experiments with different sample sizes
 def run_experiments():
     # slab / massart (threshold ERM only)
@@ -147,18 +360,18 @@ def run_experiments():
         for n in SAMPLE_SIZES:
             plugin_excess = []
             erm_excess = []
-            h = 1.0 * n**(-1.0/3.0) # c = 1
+            bandwidth = 1.0 * n**(-1.0/3.0) # c = 1
             for seed in range(NUM_SEEDS):
                 x_train, y_train, x_test, test_prob = create_data(
                     "smooth", n, seed, gamma=gamma
                 )
                 # plug-in
-                eta_hat = local_linear_predict(x_train, y_train, x_test, h)
+                eta_hat = local_linear_predict(x_train, y_train, x_test, bandwidth)
                 plugin_preds = (eta_hat > 0.5).astype(int)
                 plugin_excess.append(find_excess_risk(plugin_preds, test_prob))
                 # threshold ERM (for comparison)
-                thr = threshold_fit(x_train, y_train)
-                erm_preds = (x_test >= thr).astype(int)
+                threshold = threshold_fit(x_train, y_train)
+                erm_preds = (x_test >= threshold).astype(int)
                 erm_excess.append(find_excess_risk(erm_preds, test_prob))
 
             print(
@@ -173,15 +386,32 @@ def collect_and_plot(n_seeds=None):
         n_seeds = NUM_SEEDS
     records = []
 
-    # original slab / massart (threshold ERM)
+    # threshold ERM for slab and massart
     for experiment in ["slab", "massart"]:
         for n in SAMPLE_SIZES:
             excesses = []
+            plugin_excesses = []
+            bandwidth = 1.0 * n**(-1/3)
+
+            # run the experiment for each seed
             for seed in range(n_seeds):
                 x_train, y_train, x_test, test_prob = create_data(experiment, n, seed)
+
+                # find threshold and calculate excess risk
                 thr = threshold_fit(x_train, y_train)
                 preds = (x_test >= thr).astype(int)
                 excesses.append(find_excess_risk(preds, test_prob))
+
+                # plug in for massart
+                if experiment == "massart":
+                    eta_hat = local_linear_predict(
+                        x_train, y_train, x_test, bandwidth
+                    )
+                    plugin_preds = (eta_hat > 0.5).astype(int)
+                    plugin_excesses.append(
+                        find_excess_risk(plugin_preds, test_prob)
+                    )
+
             records.append({
                 "experiment": experiment,
                 "alpha": np.nan,
@@ -190,18 +420,28 @@ def collect_and_plot(n_seeds=None):
                 "excess_mean": np.mean(excesses),
                 "excess_std": np.std(excesses)
             })
+            if experiment == "massart":
+                records.append({
+                    "experiment": experiment,
+                    "alpha": np.nan,
+                    "n": n,
+                    "method": "plug-in",
+                    "excess_mean": np.mean(plugin_excesses),
+                    "excess_std": np.std(plugin_excesses)
+                })
+
 
     # smooth margin – plug-in and threshold ERM
     for gamma, alpha in [(1.0, 1), (0.5, 2)]:
         for n in SAMPLE_SIZES:
-            h = 1.0 * n**(-1/3)
+            bandwidth = 1.0 * n**(-1/3)
             plugin_ex, erm_ex = [], []
             for seed in range(n_seeds):
                 x_train, y_train, x_test, test_prob = create_data(
                     "smooth", n, seed, gamma=gamma
                 )
                 # plug-in
-                eta_hat = local_linear_predict(x_train, y_train, x_test, h)
+                eta_hat = local_linear_predict(x_train, y_train, x_test, bandwidth)
                 plugin_ex.append(find_excess_risk((eta_hat > 0.5).astype(int), test_prob))
                 # threshold ERM
                 thr = threshold_fit(x_train, y_train)
@@ -246,3 +486,4 @@ def collect_and_plot(n_seeds=None):
 if __name__ == "__main__":
     # run_experiments() # 
     collect_and_plot() # produces the table + figure
+    run_banknote() # runs the uci banknote experiment
